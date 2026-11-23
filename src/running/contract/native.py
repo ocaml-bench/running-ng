@@ -154,8 +154,11 @@ class NativeEmitter:
         version = spec.get("version") or runtime_name
         commit = spec.get("commit") or spec.get("hash")
         options = spec.get("configure_args") or []
+        tokens = config_str.split("|")[1:]
+        identity = [tok for tok in tokens
+                    if not (self.modifiers.get(tok.split("-")[0]) or {}).get("measurement_only")]
         dims = {}
-        for tok in config_str.split("|")[1:]:
+        for tok in tokens:
             parts = tok.split("-")
             name = parts[0]
             value = None
@@ -178,9 +181,9 @@ class NativeEmitter:
                 # Any other modifier changes the measured program, so it splits
                 # configs under its own name.
                 dims.setdefault(name, True if value is None else value)
-        d = emit.config_descriptor(kind, version, commit, options, dims,
+        d = emit.config_descriptor(kind, version, commit, options, identity, dims,
                                    runtime_name=runtime_name,
-                                   modifiers=config_str.split("|")[1:],
+                                   all_modifiers=tokens,
                                    tools=["olly", "perf"])
         self._cfg_cache[config_str] = d
         if register:

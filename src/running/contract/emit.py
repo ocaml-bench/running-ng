@@ -96,25 +96,30 @@ def dimensions_from_modifiers(modifiers):
     return dims
 
 
-def config_descriptor(kind, version, commit=None, options=None, dimensions=None,
-                      runtime_name=None, modifiers=None, tools=None):
+def config_descriptor(kind, version, commit=None, options=None, modifiers=None,
+                      dimensions=None, runtime_name=None, all_modifiers=None, tools=None):
+    """`modifiers` are the identity tokens (measurement_only ones excluded);
+    `all_modifiers` every token applied."""
     options = options or []
+    modifiers = modifiers or []
     dimensions = dimensions or {}
-    cid = vocab.config_id(kind, version, commit, options, dimensions)
+    cid = vocab.config_id(kind, version, commit, options, modifiers)
     rt = {"kind": kind, "version": version}
     if commit:
         rt["commit"] = commit
     if options:
         rt["options"] = options
     c = {"config_id": cid, "runtime": rt}
+    if modifiers:
+        c["modifiers"] = modifiers
     if dimensions:
         c["dimensions"] = dimensions
     if tools:
         c["tools"] = tools
     if runtime_name:
         c["_runtime_name"] = runtime_name
-    if modifiers:
-        c["_modifiers"] = modifiers
+    if all_modifiers:
+        c["_modifiers"] = all_modifiers
     return c
 
 

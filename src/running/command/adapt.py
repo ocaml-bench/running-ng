@@ -1,5 +1,6 @@
 """`running adapt`: run contract-adapter on a legacy run directory to emit
-<run>/contract/{manifest,measurements}.json. Skipped when the config sets
+<run>/contract/ (manifest.json, measurements/*.ndjson) and, when the run config
+has an experiment block, <run>/experiment.yml. Skipped when the config sets
 ``schema_version`` (the runner then emits the contract natively).
 """
 import logging
@@ -19,6 +20,9 @@ def setup_parser(subparsers):
                    help="a legacy run directory containing olly_/perf_ sidecars")
     f.add_argument("-o", "--out", type=Path, default=None,
                    help="output contract dir (default: RUN_DIR/contract)")
+    f.add_argument("--runbms", type=Path, default=None,
+                   help="the run config to read identity, dimensions and the experiment "
+                        "from (default: RUN_DIR/runbms.yml)")
     f.add_argument("-c", "--config", type=Path, default=None,
                    help="the runbms config, to read its schema_version switch")
     f.add_argument("--adapter", type=Path, default=None,
@@ -105,35 +109,29 @@ def run(args) -> bool:
     out = args.get("out") or (run_dir / "contract")
     cmd = [str(adapter), str(run_dir), str(out)]
 
-    # Pre-resolve runbms.yml to JSON here: PyYAML handles anchors/merge keys
-    # that the adapter's OCaml YAML reader rejects.
-    runbms = run_dir / "runbms.yml"
-    tmps = []
+    # Pre-resolve the run config to JSON here: PyYAML handles anchors/merge
+    # keys that the adapter's OCaml YAML reader rejects.
+    runbms = args.get("runbms") or (run_dir / "runbms.yml")
+    tmp = None
     if runbms.exists():
         try:
             import yaml, json, tempfile
             cfg = yaml.safe_load(runbms.read_text())
-            cfg = cfg if isinstance(cfg, dict) else {}
-
-            def _tmp(obj, suffix, flag):
-                fd = tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False)
-                json.dump(obj, fd)
-                fd.close()
-                tmps.append(fd.name)
-                cmd.extend([flag, fd.name])
-
-            if cfg.get("runtimes"):
-                _tmp(cfg["runtimes"], ".runtimes.json", "--runtimes")
-            if cfg.get("comparisons"):
-                _tmp(cfg["comparisons"], ".comparisons.json", "--comparisons")
+            with tempfile.NamedTemporaryFile("w", suffix=".runbms.json", delete=False) as fd:
+                json.dump(cfg if isinstance(cfg, dict) else {}, fd)
+            tmp = fd.name
+            cmd.extend(["--config", tmp])
         except Exception as e:
             logger.warning("could not pre-resolve %s (%s); adapter will use its own parse", runbms, e)
+    elif args.get("runbms"):
+        logger.error("%s does not exist", runbms)
+        return True
 
     logger.info("adapting %s -> %s (via %s)", run_dir, out, adapter)
     rc = subprocess.run(cmd).returncode
-    for t in tmps:
+    if tmp:
         try:
-            os.remove(t)
+            os.remove(tmp)
         except OSError:
             pass
     if rc != 0:
