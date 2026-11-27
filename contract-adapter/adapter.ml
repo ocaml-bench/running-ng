@@ -492,6 +492,20 @@ let olly_metrics (rt : Contract.runtime) olly =
       | None -> None)
     Registry.olly_field_map
 
+(* perf reports time counters in the unit it names: msec since perf 6.x, ns
+   with an empty unit before. The catalog's time metrics are in ns. *)
+let to_ns = [ ("", 1.); ("ns", 1.); ("nsec", 1.); ("us", 1e3); ("usec", 1e3); ("ms", 1e6); ("msec", 1e6); ("s", 1e9); ("sec", 1e9) ]
+
+let perf_value name e =
+  match fnum (get e "counter-value") with
+  | None -> None
+  | Some v -> (
+      match List.assoc_opt name Registry.metric_catalog with
+      | Some ("ns", _, _) -> (
+          let u = match get e "unit" with `String u -> String.lowercase_ascii (String.trim u) | _ -> "" in
+          match List.assoc_opt u to_ns with Some k -> Some (v *. k) | None -> None)
+      | _ -> Some v)
+
 let perf_metrics perf =
   match perf with
   | `List entries ->
@@ -500,7 +514,7 @@ let perf_metrics perf =
           match get e "event" with
           | `String ev -> (
               match List.assoc_opt ev Registry.perf_event_map with
-              | Some name -> ( match fnum (get e "counter-value") with Some v -> make_metric name v | None -> None)
+              | Some name -> Option.bind (perf_value name e) (make_metric name)
               | None -> None)
           | _ -> None)
         entries

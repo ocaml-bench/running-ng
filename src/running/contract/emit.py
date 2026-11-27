@@ -90,6 +90,23 @@ def olly_metrics(olly, runtime=None):
     return out
 
 
+# perf reports time counters in the unit it names: msec since perf 6.x, ns
+# with an empty unit before. The catalog's time metrics are in ns.
+_TO_NS = {"": 1.0, "ns": 1.0, "nsec": 1.0, "us": 1e3, "usec": 1e3,
+          "ms": 1e6, "msec": 1e6, "s": 1e9, "sec": 1e9}
+
+
+def _perf_value(name, e):
+    v = e.get("counter-value")
+    if vocab.METRIC_CATALOG.get(name, {}).get("unit") != "ns":
+        return v
+    scale = _TO_NS.get((e.get("unit") or "").strip().lower())
+    try:
+        return None if scale is None else float(v) * scale
+    except (TypeError, ValueError):
+        return None
+
+
 def perf_metrics(perf, incomplete=False):
     out = []
     if not isinstance(perf, list):
@@ -97,7 +114,7 @@ def perf_metrics(perf, incomplete=False):
     for e in perf:
         name = vocab.PERF_EVENT_MAP.get(e.get("event"))
         if name:
-            m = _metric(name, e.get("counter-value"))
+            m = _metric(name, _perf_value(name, e))
             if m:
                 out.append(m)
     if incomplete:
