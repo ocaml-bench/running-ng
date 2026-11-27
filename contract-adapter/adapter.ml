@@ -565,6 +565,45 @@ let load_builds dir config_for configs benches : Contract.build list =
         | _ -> None)
       (match List.assoc_opt "builds" (fields (Yojson.Safe.from_file path)) with Some (`List l) -> l | _ -> [])
 
+(* Legacy sidecars record no exit status, so crashed invocations are found in
+   the run log: one "-----" section per invocation, the program's output, then
+   "*****" and the companion JSON. An invocation crashed if its output has
+   OCaml's "Fatal error:", or if olly's wall time is non-positive and it used
+   under a tenth of the log's median CPU time. Native emission drops these. *)
+let crashed_invocations dir files base olly_recs =
+  match List.find_opt (fun f -> List.mem f files) [ base ^ ".log"; base ^ ".log.gz" ] with
+  | None -> fun _ -> false
+  | Some log ->
+      let sections = ref [] and fatal = ref false and json = ref None in
+      let close () = (match !json with Some j -> sections := (!fatal, String.concat "\n" (List.rev j)) :: !sections | None -> ()) in
+      List.iter
+        (fun l ->
+          if l = "-----" then (close (); fatal := false; json := None)
+          else if l = "*****" then json := Some []
+          else
+            match !json with
+            | Some j when j = [] || List.hd j <> "}" -> json := Some (l :: j)
+            | Some _ -> ()
+            | None -> if starts_with "Fatal error:" l then fatal := true)
+        (read_lines (Filename.concat dir log));
+      close ();
+      let sections = Array.of_list (List.rev !sections) in
+      let cpu (_, j) =
+        try
+          let r = get (Yojson.Safe.from_string j) "rusage" in
+          match (fnum (get r "user_time"), fnum (get r "system_time")) with Some u, Some s -> Some (u +. s) | _ -> None
+        with _ -> None
+      in
+      let cpus = Array.to_list sections |> List.filter_map cpu |> List.sort compare in
+      let median = match cpus with [] -> None | l -> Some (List.nth l (List.length l / 2)) in
+      fun i ->
+        i < Array.length sections
+        && (fst sections.(i)
+           ||
+           match (path_num (List.nth olly_recs i) "wall_time", cpu sections.(i), median) with
+           | Some w, Some c, Some m -> w <= 0. && c < 0.1 *. m
+           | _ -> false)
+
 let load rc decls dir =
   let run_id = run_id_of_dir dir in
   let known = List.map fst (section rc "runtimes") in
@@ -582,6 +621,7 @@ let load rc decls dir =
       files
   in
   let measurements = ref [] in
+  let dropped = ref 0 in
   let errors = ref [] in
   let configs = Hashtbl.create 16 in
   let benches = Hashtbl.create 16 in
@@ -620,7 +660,9 @@ let load rc decls dir =
             if perf_recs = [] then List.length olly_recs
             else min (List.length olly_recs) (List.length perf_recs)
           in
+          let crashed = crashed_invocations dir files base olly_recs in
           for i = 0 to n - 1 do
+            if crashed i then incr dropped else begin
             let olly = List.nth olly_recs i in
             let perf = if i < List.length perf_recs then List.nth perf_recs i else `Null in
             let m =
@@ -640,8 +682,10 @@ let load rc decls dir =
                 }
             in
             measurements := m :: !measurements
+            end
           done))
     ollys;
+  if !dropped > 0 then Printf.eprintf "adapter: dropped %d crashed invocation(s)\n%!" !dropped;
   if !errors <> [] then fail (List.rev !errors);
   let builds = load_builds dir config_for configs benches in
   let measurements = List.rev !measurements in

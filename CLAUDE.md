@@ -697,8 +697,10 @@ says so.
   runner classifies any `returncode != expected_exit` (default 0) as
   `SubprocessrExit.Error`, and `contract/native.py` drops crashed invocations
   wholesale — so without the declaration the cell's olly/perf data is silently
-  absent from `contract/`, while the legacy adapter (which reads the sidecars)
-  keeps it. That divergence is invisible unless you diff the two paths. No
+  absent from `contract/`, while the legacy adapter (which has no exit status)
+  drops only what the run log shows as a crash (`Fatal error:`, or a
+  non-positive olly wall time with under a tenth of the median CPU time) and
+  keeps the rest. That divergence is invisible unless you diff the two paths. No
   benchmark needs it today: `alt_ergo_unsat_smt2` exited 142 under
   `--timelimit 15` until 2026-10-06, and now stops at `--steps-bound 12000`
   and exits 0 (a timeout raised from a signal handler is fatal on OxCaml). The
