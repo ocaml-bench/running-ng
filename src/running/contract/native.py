@@ -206,12 +206,12 @@ class NativeEmitter:
         key = (name, cid)
         inv = self._inv.get(key, 0)
         self._inv[key] = inv + 1
-        olly_m = emit.olly_metrics(data.get("olly"))
+        olly_m = emit.olly_metrics(data.get("olly"), cfg["runtime"])
         # perf counters of a crashed invocation are partial too; drop both tools.
         if emit.crashed(olly_m):
             return
         for tool, metrics in (("olly", olly_m),
-                              ("perf", emit.perf_metrics(data.get("perf")))):
+                              ("perf", emit.perf_metrics(data.get("perf"), data.get("perf_incomplete")))):
             if data.get(tool) is not None:
                 m = emit.measurement(self.run_id, name, suite, cid, inv, metrics)
                 emit.append_ndjson(str(self._ndjson(tool)), m)

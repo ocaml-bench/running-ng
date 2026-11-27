@@ -684,9 +684,9 @@ says so.
   Configs now use a bare `perf_grp1` (lavyek still adds `re_par|md_par|pin_lavyek`);
   one specialised lab config still carries `re-25` but the suite values override it.
   Values are 5.5.0/32-core minimums — re-probe on a very different farm.
-  An overflow makes olly write `stats_reliable: false`; the harness warns, but
-  the flag is not a contract metric (that needs a `bench-contract` vocabulary
-  bump), so a contract consumer cannot filter those rows.
+  An overflow makes olly write `stats_reliable: false`; the harness warns, and
+  both producers mark every olly metric of that invocation `invalid` (contract
+  1.1), so consumers exclude them. `perf_incomplete` does the same for perf.
 - **`-d` (dry run) still builds compilers.** `opam_roots.ensure` is called from
   `OCaml.__init__`, which `Configuration.resolve_class()` runs before any
   dry-run check — so `-d` on a config with an unbuilt runtime compiles a

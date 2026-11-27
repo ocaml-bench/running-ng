@@ -160,6 +160,17 @@ TOOL_SUPPORTED_VERSIONS = {
     ]
 }
 
+RUNTIME_METRIC_BUGS = [
+    {
+        "version": "5.5.0",
+        "metrics": [
+            "minor_words",
+            "promoted_pct"
+        ],
+        "reason": "OCaml 5.5.0 reports minor allocation in bytes, not words (fixed in 5.5.1, ocaml/ocaml#14969)"
+    }
+]
+
 
 def config_id(kind, version, commit, options, modifiers):
     """Content hash of a config's normative fields; identical to the OCaml side.

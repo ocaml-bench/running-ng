@@ -48,7 +48,28 @@ def _check_olly_output_version(olly):
             v, vocab.OLLY_OUTPUT_VERSION_SUPPORTED)
 
 
-def olly_metrics(olly):
+OLLY_UNRELIABLE = "olly: stats_reliable is false (runtime events lost)"
+PERF_INCOMPLETE = "perf: task-clock well below CPU time (threads missed)"
+
+
+def _invalidate(metrics, reason):
+    """Kept for inspection, but not data."""
+    for m in metrics:
+        m["invalid"] = reason
+    return metrics
+
+
+def _runtime_bug(runtime, name):
+    """A metric this runtime release is known to report wrongly (registry.ml)."""
+    if not runtime or runtime.get("kind") != "OCaml":
+        return None
+    for b in vocab.RUNTIME_METRIC_BUGS:
+        if b["version"] == runtime.get("version") and name in b["metrics"]:
+            return b["reason"]
+    return None
+
+
+def olly_metrics(olly, runtime=None):
     out = []
     if not isinstance(olly, dict):
         return out
@@ -59,10 +80,17 @@ def olly_metrics(olly):
             m = _metric(name, v)
             if m:
                 out.append(m)
+    if olly.get("stats_reliable") is False:
+        _invalidate(out, OLLY_UNRELIABLE)
+    else:
+        for m in out:
+            why = _runtime_bug(runtime, m["name"])
+            if why:
+                m["invalid"] = why
     return out
 
 
-def perf_metrics(perf):
+def perf_metrics(perf, incomplete=False):
     out = []
     if not isinstance(perf, list):
         return out
@@ -72,6 +100,8 @@ def perf_metrics(perf):
             m = _metric(name, e.get("counter-value"))
             if m:
                 out.append(m)
+    if incomplete:
+        _invalidate(out, PERF_INCOMPLETE)
     return out
 
 

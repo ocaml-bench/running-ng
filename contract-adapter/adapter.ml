@@ -440,7 +440,7 @@ let path_num j key = match dotted j (String.split_on_char '.' key) with Some v -
 
 let make_metric name value : Contract.metric option =
   match List.assoc_opt name Registry.metric_catalog with
-  | Some (unit_, layer, source) -> Some Contract.{ name; value; unit_; source; layer }
+  | Some (unit_, layer, source) -> Some Contract.{ name; value; unit_; source; layer; invalid = None }
   | None -> None
 
 let warned = Hashtbl.create 4
@@ -461,10 +461,35 @@ let olly_version_ok olly =
       end
   | _ -> true
 
-let olly_metrics olly =
+(* olly says whether its event stream was complete; older olly does not, and
+   then a non-positive wall time is the sign of lost events. *)
+let olly_unreliable olly =
+  match get olly "stats_reliable" with
+  | `Bool false -> Some "olly: stats_reliable is false (runtime events lost)"
+  | `Bool true -> None
+  | _ -> (
+      match path_num olly "wall_time" with
+      | Some w when w <= 0. -> Some "olly: non-positive wall time (runtime events lost)"
+      | _ -> None)
+
+(* A metric this runtime release is known to report wrongly (registry.ml). *)
+let runtime_bug (rt : Contract.runtime) name =
+  if rt.kind <> "OCaml" then None
+  else
+    List.find_map
+      (fun (v, ms, why) -> if v = rt.version && List.mem name ms then Some why else None)
+      Registry.runtime_metric_bugs
+
+let olly_metrics (rt : Contract.runtime) olly =
   let _ = olly_version_ok olly in
+  let unreliable = olly_unreliable olly in
   List.filter_map
-    (fun (path, name) -> match path_num olly path with Some v -> make_metric name v | None -> None)
+    (fun (path, name) ->
+      match path_num olly path with
+      | Some v ->
+          let invalid = match unreliable with Some _ -> unreliable | None -> runtime_bug rt name in
+          Option.map (fun (m : Contract.metric) -> { m with invalid }) (make_metric name v)
+      | None -> None)
     Registry.olly_field_map
 
 let perf_metrics perf =
@@ -592,7 +617,7 @@ let load rc decls dir =
                   benchmark = { name = meta.benchmark; suite = meta.suite; tags = [] };
                   config = { config_id = cfg.config_id };
                   invocation = i;
-                  metrics = olly_metrics olly @ perf_metrics perf;
+                  metrics = olly_metrics cfg.runtime olly @ perf_metrics perf;
                   raw_ref =
                     ("olly", Printf.sprintf "%s#L%d" olly_file (i + 1))
                     :: (match perf_file with

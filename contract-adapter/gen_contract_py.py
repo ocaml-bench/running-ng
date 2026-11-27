@@ -28,6 +28,8 @@ DIMENSION_OF_MODIFIER = @@DIMENSION_OF_MODIFIER@@
 OLLY_OUTPUT_VERSION_SUPPORTED = @@OLLY_OUTPUT_VERSION_SUPPORTED@@
 TOOL_SUPPORTED_VERSIONS = @@TOOL_SUPPORTED_VERSIONS@@
 
+RUNTIME_METRIC_BUGS = @@RUNTIME_METRIC_BUGS@@
+
 
 def config_id(kind, version, commit, options, modifiers):
     """Content hash of a config's normative fields; identical to the OCaml side.
@@ -63,6 +65,7 @@ def main():
         "@@DIMENSION_OF_MODIFIER@@": pyliteral(vocab["dimension_of_modifier"]),
         "@@OLLY_OUTPUT_VERSION_SUPPORTED@@": pyliteral(vocab["olly_output_version_supported"]),
         "@@TOOL_SUPPORTED_VERSIONS@@": pyliteral(vocab["tool_supported_versions"]),
+        "@@RUNTIME_METRIC_BUGS@@": pyliteral(vocab["runtime_metric_bugs"]),
     }
     text = TEMPLATE
     for k, v in subs.items():
