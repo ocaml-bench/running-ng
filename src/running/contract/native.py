@@ -154,8 +154,11 @@ class NativeEmitter:
         version = spec.get("version") or runtime_name
         commit = spec.get("commit") or spec.get("hash")
         options = spec.get("configure_args") or []
+        tokens = config_str.split("|")[1:]
+        identity = [tok for tok in tokens
+                    if not (self.modifiers.get(tok.split("-")[0]) or {}).get("measurement_only")]
         dims = {}
-        for tok in config_str.split("|")[1:]:
+        for tok in tokens:
             parts = tok.split("-")
             name = parts[0]
             value = None
@@ -178,9 +181,9 @@ class NativeEmitter:
                 # Any other modifier changes the measured program, so it splits
                 # configs under its own name.
                 dims.setdefault(name, True if value is None else value)
-        d = emit.config_descriptor(kind, version, commit, options, dims,
+        d = emit.config_descriptor(kind, version, commit, options, identity, dims,
                                    runtime_name=runtime_name,
-                                   modifiers=config_str.split("|")[1:],
+                                   all_modifiers=tokens,
                                    tools=["olly", "perf"])
         self._cfg_cache[config_str] = d
         if register:
@@ -203,12 +206,12 @@ class NativeEmitter:
         key = (name, cid)
         inv = self._inv.get(key, 0)
         self._inv[key] = inv + 1
-        olly_m = emit.olly_metrics(data.get("olly"))
+        olly_m = emit.olly_metrics(data.get("olly"), cfg["runtime"])
         # perf counters of a crashed invocation are partial too; drop both tools.
         if emit.crashed(olly_m):
             return
         for tool, metrics in (("olly", olly_m),
-                              ("perf", emit.perf_metrics(data.get("perf")))):
+                              ("perf", emit.perf_metrics(data.get("perf"), data.get("perf_incomplete")))):
             if data.get(tool) is not None:
                 m = emit.measurement(self.run_id, name, suite, cid, inv, metrics)
                 emit.append_ndjson(str(self._ndjson(tool)), m)

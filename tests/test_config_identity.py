@@ -59,3 +59,16 @@ def test_an_unmarked_observer_is_warned_about(tmp_path, caplog):
         NativeEmitter(tmp_path, "run", RUNTIMES,
                       modifiers={"perf_grp9": {"type": "PerfAndOllyAttach"}})
     assert "perf_grp9" in caplog.text
+
+
+def test_identity_is_the_modifier_tokens_in_any_order(tmp_path):
+    d = _desc(tmp_path, "ocaml|perf_grp1|s-32768|jemalloc")
+    assert d["modifiers"] == ["s-32768", "jemalloc"]
+    assert d["_modifiers"] == ["perf_grp1", "s-32768", "jemalloc"]
+    assert d["config_id"] == _desc(tmp_path, "ocaml|jemalloc|s-32768|perf_grp2")["config_id"]
+
+
+def test_config_id_matches_the_ocaml_recipe(tmp_path):
+    # OCaml 5.5.1 with jemalloc, as the contract adapter computes it
+    assert _desc(tmp_path, "ocaml|perf_grp1|jemalloc")["config_id"] == \
+        "cfg_788beed5b93498bcf179cf026f470b5e"

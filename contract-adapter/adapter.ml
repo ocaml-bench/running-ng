@@ -1,30 +1,28 @@
-(* adapter.ml — PRODUCER-SIDE legacy → contract shim (lives in running-ng).
+(* adapter.ml — converts a legacy running-ng run directory into data-contract
+   artifacts (Schema.Contract):
 
-   Built against the shared contract opam package `bench-contract` (module
-   `Schema`). `adapter --schema-version` prints the contract version it was built
-   against, so running-ng can warn when the installed bench-contract package is
-   newer than the adapter (see contract-adapter/README.md).
+     adapter <legacy-run-dir> <out-dir> [--config <json>]
+       -> <out-dir>/manifest.json                (Contract.manifest)
+       -> <out-dir>/measurements/{olly,perf}.ndjson
+       -> <out-dir>/../experiment.yml            (Contract.experiment, if the run has one)
 
-   This is the ONE place that knows running-ng's legacy on-disk layout (filenames
-   + raw olly_/perf_ sidecars). It converts a legacy run directory into
-   data-contract artifacts (Schema.Contract) and writes them to an output dir:
+   This is the one place that knows running-ng's legacy on-disk layout
+   (filenames + raw olly_/perf_ sidecars). Everything else about the run comes
+   from its config: runbms.yml in the run dir, or the same config already
+   resolved to JSON (--config, written by `running adapt`, which handles YAML
+   anchors). Runs whose config sets schema_version emit the contract natively
+   and do not need this.
 
-     adapter <legacy-run-dir> <out-dir>
-       -> <out-dir>/manifest.json       (Contract.manifest)
-       -> <out-dir>/measurements.json   (Contract.measurement array)
+   `adapter --schema-version` prints the contract version it was built against,
+   so running-ng can tell when the installed bench-contract is newer.
 
-   The ingestor and everything downstream consume ONLY these contract artifacts
-   and never see the legacy layout. When running-ng emits contract artifacts
-   natively (config schema_version set), this adapter is bypassed entirely; it
-   remains only for legacy / archived runs (a sunset path).
-
-   Output is stamped with provenance (manifest._produced_by) and validated before
-   writing. *)
+   Output is stamped with provenance (manifest._produced_by) and validated with
+   the ingestor's own checks before anything is written. *)
 
 open Schema
 module U = Yojson.Safe.Util
 
-let adapter_version = "adapter 0.1 (from legacy)"
+let adapter_version = "adapter 0.2 (from legacy)"
 
 (* ------------------------------------------------------------------ *)
 (* Small string helpers                                                 *)
@@ -48,218 +46,325 @@ let contains_sub s sub =
   in
   lb = 0 || go 0
 
-(* ------------------------------------------------------------------ *)
-(* Filename metadata (the quarantined legacy knowledge)                 *)
-(*   <bench>.<hfac>.<size>.<runtime…>.<mod…>.<suite>                     *)
-(* ------------------------------------------------------------------ *)
-
-let known_flag_suffixes = [ "fp-flambda"; "flambda"; "fp" ]
-
-let split_ocaml s =
-  let rec go = function
-    | [] -> (s, "baseline")
-    | suf :: rest ->
-        let tail = "-" ^ suf in
-        if ends_with tail s then (String.sub s 0 (String.length s - String.length tail), suf)
-        else go rest
-  in
-  go known_flag_suffixes
-
-let strip_runtime_prefix s =
-  if starts_with "ocaml-" s then strip_prefix "ocaml-" s
-  else if starts_with "oxcaml-" s then strip_prefix "oxcaml-" s
-  else s
-
-let infer_kind runtime_name =
-  let s = String.lowercase_ascii runtime_name in
-  if contains_sub s "oxcaml" then "OxCaml"
-  else if contains_sub s "mmtk" then "OCamlMMTk"
-  else "OCaml"
-
-let option_of_flag = function "fp" -> "frame-pointers" | other -> other
-
-let options_of_flags = function
-  | "baseline" -> []
-  | flags -> List.map option_of_flag (String.split_on_char '-' flags)
-
-type meta = {
-  benchmark : string;
-  suite : string;
-  runtime_name : string;
-  version : string;
-  options : string list;
-  kind : string;
-  dimensions : Contract.dimensions;
-  modifiers : string list;
-}
-
-let dedup_keep_first (l : (string * 'a) list) : (string * 'a) list =
-  let seen = Hashtbl.create 8 in
-  List.filter
-    (fun (k, _) -> if Hashtbl.mem seen k then false else (Hashtbl.add seen k (); true))
-    l
-
-let parse_meta base : meta option =
-  match String.split_on_char '.' base with
-  | bench :: _hfac :: _size :: rest when rest <> [] ->
-      let arr = Array.of_list rest in
-      let n = Array.length arr in
-      let suite = arr.(n - 1) in
-      let p = ref (-1) in
-      Array.iteri (fun i t -> if !p < 0 && starts_with "perf_grp" t then p := i) arr;
-      let runtime_hi = if !p >= 1 then !p else 1 in
-      let runtime_name = String.concat "." (Array.to_list (Array.sub arr 0 runtime_hi)) in
-      let mod_tokens =
-        if n - 1 - runtime_hi > 0 then Array.to_list (Array.sub arr runtime_hi (n - 1 - runtime_hi))
-        else []
-      in
-      let version, flags = split_ocaml (strip_runtime_prefix runtime_name) in
-      let dims =
-        List.filter_map
-          (fun tok ->
-            match String.index_opt tok '-' with
-            | Some i ->
-                let k = String.sub tok 0 i in
-                let v = String.sub tok (i + 1) (String.length tok - i - 1) in
-                if k = "re_par" || k = "md_par" then None
-                else (
-                  match List.assoc_opt k Registry.dimension_of_modifier with
-                  | Some (dim, _unit) ->
-                      let jv =
-                        match int_of_string_opt v with Some i -> `Int i | None -> `String v
-                      in
-                      Some (dim, jv)
-                  | None -> None)
-            | None -> None)
-          mod_tokens
-        |> dedup_keep_first
-      in
-      Some
-        {
-          benchmark = bench;
-          suite;
-          runtime_name;
-          version;
-          options = options_of_flags flags;
-          kind = infer_kind runtime_name;
-          dimensions = dims;
-          modifiers = mod_tokens;
-        }
-  | _ -> None
+let ( let* ) = Result.bind
 
 (* ------------------------------------------------------------------ *)
-(* runbms.yml — the authoritative run metadata running-ng writes.       *)
-(* Runtime identity (kind/version/commit/options) comes from here, keyed *)
-(* by the runtime NAME in the filename; the filename is only the join    *)
-(* key. Options are the raw configure_args — the same source a native    *)
-(* runner reads — so config_id matches across adapter and native.        *)
+(* The run config (runbms.yml) as JSON                                  *)
 (* ------------------------------------------------------------------ *)
 
-type rt_identity = { rk : string; rv : string option; rc : string option; ro : string list }
-
-let read_file path =
-  let ic = open_in_bin path in
-  let n = in_channel_length ic in
-  let s = really_input_string ic n in
-  close_in ic;
-  s
-
-let read_runtimes dir : (string, rt_identity) Hashtbl.t =
-  let tbl = Hashtbl.create 16 in
-  let add_runtimes runtimes =
-    List.iter
-      (fun (name, spec) ->
-        match spec with
-        | `O fields ->
-            let s k = match List.assoc_opt k fields with Some (`String v) -> Some v | _ -> None in
-            let opts =
-              match List.assoc_opt "configure_args" fields with
-              | Some (`A l) -> List.filter_map (function `String s -> Some s | _ -> None) l
-              | _ -> []
-            in
-            Hashtbl.replace tbl name
-              { rk = (match s "type" with Some t -> t | None -> "OCaml"); rv = s "version"; rc = s "commit"; ro = opts }
-        | _ -> ())
-      runtimes
-  in
-  let path = Filename.concat dir "runbms.yml" in
-  if Sys.file_exists path then begin
-    match Yaml.of_string (read_file path) with
-    | Ok (`O top) -> (
-        match List.assoc_opt "runtimes" top with Some (`O r) -> add_runtimes r | _ -> ())
-    | Ok _ -> ()
-    | Error (`Msg e) ->
-        Printf.eprintf
-          "WARN: could not parse %s (%s); falling back to filename identity. \
-           Use `running adapt` (resolves YAML anchors via PyYAML) for authoritative identity.\n%!"
-          path e
-  end;
-  tbl
-
-(* Runtimes provided as JSON (e.g. by `running adapt`, which resolves runbms.yml's
-   YAML anchors/merges via PyYAML). Same shape as runbms.yml's `runtimes:` block. *)
-let runtimes_from_json path : (string, rt_identity) Hashtbl.t =
-  let tbl = Hashtbl.create 16 in
-  (try
-     match Yojson.Safe.from_file path with
-     | `Assoc runtimes ->
-         List.iter
-           (fun (name, spec) ->
-             match spec with
-             | `Assoc fields ->
-                 let s k = match List.assoc_opt k fields with Some (`String v) -> Some v | _ -> None in
-                 let opts =
-                   match List.assoc_opt "configure_args" fields with
-                   | Some (`List l) -> List.filter_map (function `String s -> Some s | _ -> None) l
-                   | _ -> []
-                 in
-                 Hashtbl.replace tbl name
-                   { rk = (match s "type" with Some t -> t | None -> "OCaml"); rv = s "version"; rc = s "commit"; ro = opts }
-             | _ -> ())
-           runtimes
-     | _ -> ()
-   with e -> Printf.eprintf "WARN: could not read runtimes json %s: %s\n%!" path (Printexc.to_string e));
-  tbl
-
-(* ------------------------------------------------------------------ *)
-(* Comparisons — mirror the native (Python) mapping: running-ng's a/b   *)
-(* blocks -> contract inter-runtime comparisons, so adapted-legacy and   *)
-(* native manifests carry the same comparisons.                          *)
-(* ------------------------------------------------------------------ *)
+type run_config = (string * Yojson.Safe.t) list
 
 let rec yaml_to_json (y : Yaml.value) : Yojson.Safe.t =
   match y with
   | `Null -> `Null
   | `Bool b -> `Bool b
+  | `Float f when Float.is_integer f && Float.abs f < 1e15 -> `Int (int_of_float f)
   | `Float f -> `Float f
   | `String s -> `String s
   | `A l -> `List (List.map yaml_to_json l)
   | `O l -> `Assoc (List.map (fun (k, v) -> (k, yaml_to_json v)) l)
 
-(* comparison blocks from a JSON file (passed by `running adapt`, PyYAML-resolved) *)
-let comparisons_from_json path : Yojson.Safe.t list =
-  try match Yojson.Safe.from_file path with `List l -> l | _ -> [] with _ -> []
+let rec json_to_yaml (j : Yojson.Safe.t) : Yaml.value =
+  match j with
+  | `Null -> `Null
+  | `Bool b -> `Bool b
+  | `Int i -> `Float (float_of_int i)
+  | `Intlit s -> `String s
+  | `Float f -> `Float f
+  | `String s -> `String s
+  | `List l -> `A (List.map json_to_yaml l)
+  | `Assoc l -> `O (List.map (fun (k, v) -> (k, json_to_yaml v)) l)
 
-(* comparison blocks straight from runbms.yml (direct bin/adapter, anchor-free) *)
-let comparisons_from_yaml dir : Yojson.Safe.t list =
-  let path = Filename.concat dir "runbms.yml" in
-  if not (Sys.file_exists path) then []
-  else
-    match Yaml.of_string (read_file path) with
-    | Ok (`O top) -> (
-        match List.assoc_opt "comparisons" top with Some (`A l) -> List.map yaml_to_json l | _ -> [])
-    | _ -> []
+let read_file path = In_channel.with_open_bin path In_channel.input_all
+
+let fields = function `Assoc l -> l | _ -> []
+let section (rc : run_config) k = fields (Option.value (List.assoc_opt k rc) ~default:`Null)
+let str_field k l = match List.assoc_opt k l with Some (`String s) -> Some s | _ -> None
+
+let str_list_field k l =
+  match List.assoc_opt k l with
+  | Some (`List l) -> List.filter_map (function `String s -> Some s | _ -> None) l
+  | _ -> []
+
+let read_run_config ?config dir : run_config =
+  match config with
+  | Some path -> fields (Yojson.Safe.from_file path)
+  | None -> (
+      let path = Filename.concat dir "runbms.yml" in
+      if not (Sys.file_exists path) then []
+      else
+        match Yaml.of_string (read_file path) with
+        | Ok y -> fields (yaml_to_json y)
+        | Error (`Msg e) ->
+            Printf.eprintf
+              "WARN: could not parse %s (%s); falling back to filename identity. \
+               Use `running adapt` (resolves YAML anchors via PyYAML) for authoritative identity.\n%!"
+              path e;
+            [])
+
+(* ------------------------------------------------------------------ *)
+(* Runtimes. Identity comes from the run config, keyed by the runtime   *)
+(* name; options are the raw configure_args, the same source a native   *)
+(* runner reads, so config_ids match across adapter and native. A name  *)
+(* missing from the config falls back to what its spelling tells.       *)
+(* ------------------------------------------------------------------ *)
+
+let known_flag_suffixes = [ "fp-flambda"; "flambda"; "fp" ]
+
+let flags_of_name s =
+  let s =
+    if starts_with "ocaml-" s then strip_prefix "ocaml-" s
+    else if starts_with "oxcaml-" s then strip_prefix "oxcaml-" s
+    else s
+  in
+  match List.find_opt (fun suf -> ends_with ("-" ^ suf) s) known_flag_suffixes with
+  | Some suf -> List.map (function "fp" -> "frame-pointers" | o -> o) (String.split_on_char '-' suf)
+  | None -> []
+
+let infer_kind runtime_name =
+  let s = String.lowercase_ascii runtime_name in
+  if contains_sub s "oxcaml" then "OxCaml" else if contains_sub s "mmtk" then "OCamlMMTk" else "OCaml"
+
+let runtime_spec rc name = Option.map fields (List.assoc_opt name (section rc "runtimes"))
+
+(* Without an explicit version (commit-based runtimes), the version is the
+   runtime name, as in the native emitter and the comparison selectors. *)
+let runtime_of rc name : Contract.runtime =
+  match runtime_spec rc name with
+  | Some f ->
+      {
+        kind = Option.value (str_field "type" f) ~default:"OCaml";
+        version = Option.value (str_field "version" f) ~default:name;
+        commit = (match str_field "commit" f with Some c -> Some c | None -> str_field "hash" f);
+        options = str_list_field "configure_args" f;
+      }
+  | None -> { kind = infer_kind name; version = name; commit = None; options = flags_of_name name }
+
+(* ------------------------------------------------------------------ *)
+(* Modifier tokens: `name` or `name-value`                              *)
+(* ------------------------------------------------------------------ *)
+
+let token_name tok = match String.index_opt tok '-' with Some i -> String.sub tok 0 i | None -> tok
+
+let token_arg tok =
+  match String.index_opt tok '-' with
+  | Some i -> Some (String.sub tok (i + 1) (String.length tok - i - 1))
+  | None -> None
+
+let modifier_spec rc tok = Option.map fields (List.assoc_opt (token_name tok) (section rc "modifiers"))
+
+(* Runs older than the measurement_only flag left it unset on observers, the
+   types native emission warns about; perf_grp* is an observer even when the
+   run's config is missing. *)
+let observer_types = [ "PerfAndOllyAttach"; "MemtraceAttach"; "CpuPin"; "Companion" ]
+
+let measurement_only rc tok =
+  match modifier_spec rc tok with
+  | Some f -> (
+      match List.assoc_opt "measurement_only" f with
+      | Some (`Bool b) -> b
+      | _ -> List.mem (Option.value (str_field "type" f) ~default:"") observer_types)
+  | None -> starts_with "perf_grp" tok
+
+let number_of_string s =
+  match int_of_string_opt s with
+  | Some i -> Some (`Int i)
+  | None -> Option.map (fun f -> `Float f) (float_of_string_opt s)
+
+(* ------------------------------------------------------------------ *)
+(* Filename metadata (the quarantined legacy knowledge)                 *)
+(*   <bench>.<hfac>.<size>.<runtime…>.<mod…>.<suite>                     *)
+(* Runtime names may contain dots, so the runtime is the longest prefix *)
+(* the config knows, or else everything before the first perf_grp.     *)
+(* ------------------------------------------------------------------ *)
+
+type meta = { benchmark : string; suite : string; runtime_name : string; tokens : string list }
+
+let parse_meta known base : meta option =
+  match String.split_on_char '.' base with
+  | bench :: _hfac :: _size :: rest when rest <> [] ->
+      let arr = Array.of_list rest in
+      let n = Array.length arr in
+      let prefix i = String.concat "." (Array.to_list (Array.sub arr 0 i)) in
+      let rec longest_known i = if i < 1 then None else if List.mem (prefix i) known then Some i else longest_known (i - 1) in
+      let runtime_hi =
+        match longest_known (n - 1) with
+        | Some i -> i
+        | None ->
+            let p = ref (-1) in
+            Array.iteri (fun i t -> if !p < 0 && starts_with "perf_grp" t then p := i) arr;
+            if !p >= 1 then !p else 1
+      in
+      let tokens = if n - 1 > runtime_hi then Array.to_list (Array.sub arr runtime_hi (n - 1 - runtime_hi)) else [] in
+      Some { benchmark = bench; suite = arr.(n - 1); runtime_name = prefix runtime_hi; tokens }
+  | _ -> None
+
+(* ------------------------------------------------------------------ *)
+(* Dimensions (docs/EXPERIMENTS.md in the contract repo). A run whose   *)
+(* config declares experiment.dimensions gets each config's values from *)
+(* its runtime's `dimensions:` and its modifiers' `dimension:`. Without *)
+(* declarations, they are derived as for older runs: registered         *)
+(* modifiers give their canonical dimension, any other one its own name.*)
+(* ------------------------------------------------------------------ *)
+
+let experiment_block rc = match List.assoc_opt "experiment" rc with Some (`Assoc l) -> Some l | _ -> None
+
+let declared_dimensions rc : (Contract.dimension_decl list, string) result =
+  match Option.bind (experiment_block rc) (List.assoc_opt "dimensions") with
+  | None -> Ok []
+  | Some (`Assoc ds) ->
+      List.fold_left
+        (fun acc (name, spec) ->
+          let* acc = acc in
+          match Contract.dimension_decl_of_yojson (`Assoc (("name", `String name) :: fields spec)) with
+          | Ok d -> Ok (acc @ [ d ])
+          | Error e -> Error (Printf.sprintf "dimension %s: %s" name e))
+        (Ok []) ds
+  | Some _ -> Error "experiment.dimensions must be a map from name to declaration"
+
+let dedup_keep_first (l : (string * 'a) list) : (string * 'a) list =
+  let seen = Hashtbl.create 8 in
+  List.filter (fun (k, _) -> if Hashtbl.mem seen k then false else (Hashtbl.add seen k (); true)) l
+
+let derived_dimensions identity : Contract.dimensions =
+  List.filter_map
+    (fun tok ->
+      let value = match token_arg tok with
+        | Some a -> Some (Option.value (number_of_string a) ~default:(`String a))
+        | None -> None in
+      match List.assoc_opt (token_name tok) Registry.dimension_of_modifier with
+      | Some (dim, _) -> Option.map (fun v -> (dim, v)) value
+      | None -> Some (token_name tok, Option.value value ~default:(`Bool true)))
+    identity
+  |> dedup_keep_first
+
+(* (dimension, value, what gave it) for one config, before rule 4. *)
+let references rc decls runtime_name identity =
+  let decl source d =
+    match List.find_opt (fun (x : Contract.dimension_decl) -> x.name = d) decls with
+    | Some x -> Ok x
+    | None -> Error (Printf.sprintf "%s: dimension %s is not declared" source d)
+  in
+  let checked source (d : Contract.dimension_decl) v =
+    match Resolve.check_value d v with
+    | Ok () -> Ok [ (d.name, v, source) ]
+    | Error e -> Error (Printf.sprintf "%s: %s" source e)
+  in
+  let from_runtime =
+    let source = "runtime " ^ runtime_name in
+    List.fold_left
+      (fun acc (d, v) ->
+        let* acc = acc in
+        let* x = decl source d in
+        let* r = checked source x v in
+        Ok (acc @ r))
+      (Ok [])
+      (fields (Option.value (Option.bind (runtime_spec rc runtime_name) (List.assoc_opt "dimensions")) ~default:`Null))
+  in
+  let rec from_token tok =
+    let source = "modifier " ^ tok in
+    match modifier_spec rc tok with
+    | None -> Ok []
+    | Some spec ->
+        let* own =
+          match str_field "dimension" spec with
+          | None -> Ok []
+          | Some d -> (
+              let* x = decl source d in
+              match x.kind with
+              | "categorical" ->
+                  let v = match List.assoc_opt "value" spec with
+                    | Some v -> Resolve.value_to_string v
+                    | None -> token_name tok in
+                  checked source x (`String v)
+              | "boolean" -> checked source x (`Bool true)
+              | _ -> (
+                  match token_arg tok with
+                  | None -> Error (Printf.sprintf "%s: numeric dimension %s needs a value (%s-<n>)" source d tok)
+                  | Some a -> (
+                      match number_of_string a with
+                      | Some v -> checked source x v
+                      | None -> Error (Printf.sprintf "%s: %S is not a number" source a))))
+        in
+        let members =
+          if str_field "type" spec = Some "ModifierSet" then
+            String.split_on_char '|' (Option.value (str_field "val" spec) ~default:"")
+            |> List.filter (( <> ) "")
+          else []
+        in
+        List.fold_left
+          (fun acc m -> let* acc = acc in let* r = from_token m in Ok (acc @ r))
+          (Ok own) members
+  in
+  let* rt = from_runtime in
+  List.fold_left (fun acc tok -> let* acc = acc in let* r = from_token tok in Ok (acc @ r)) (Ok rt) identity
+
+let declared_values rc decls runtime_name identity : (Contract.dimensions, string) result =
+  let* refs = references rc decls runtime_name identity in
+  List.fold_left
+    (fun acc (d, v, source) ->
+      let* acc = acc in
+      match List.find_opt (fun (d', _, _) -> d' = d) acc with
+      | Some (_, v', _) when Resolve.value_equal v v' -> Ok acc
+      | Some (_, v', source') ->
+          Error
+            (Printf.sprintf "%s gives %s = %s, but %s gives %s" source d (Resolve.value_to_string v) source'
+               (Resolve.value_to_string v'))
+      | None -> Ok (acc @ [ (d, v, source) ]))
+    (Ok []) refs
+  |> Result.map (List.map (fun (d, v, _) -> (d, v)))
+
+(* Rule 6: a declared dimension that no runtime or modifier references. *)
+let unreferenced rc (decls : Contract.dimension_decl list) =
+  let referenced =
+    List.concat_map (fun (_, spec) -> List.map fst (fields (Option.value (List.assoc_opt "dimensions" (fields spec)) ~default:`Null)))
+      (section rc "runtimes")
+    @ List.filter_map (fun (_, spec) -> str_field "dimension" (fields spec)) (section rc "modifiers")
+  in
+  List.filter_map
+    (fun (d : Contract.dimension_decl) -> if List.mem d.name referenced then None else Some d.name)
+    decls
+
+(* ------------------------------------------------------------------ *)
+(* Configs                                                              *)
+(* ------------------------------------------------------------------ *)
+
+let config_of rc decls runtime_name tokens : (Contract.config_descriptor, string) result =
+  let runtime = runtime_of rc runtime_name in
+  let identity = List.filter (fun t -> not (measurement_only rc t)) tokens in
+  let* dimensions =
+    if decls = [] then Ok (derived_dimensions identity)
+    else
+      Result.map_error
+        (fun e -> Printf.sprintf "config %s: %s" (String.concat "|" (runtime_name :: tokens)) e)
+        (declared_values rc decls runtime_name identity)
+  in
+  Ok
+    Contract.
+      {
+        config_id = Registry.canonical_config_id runtime identity;
+        runtime;
+        modifiers = identity;
+        dimensions;
+        tools = [ "perf"; "olly" ];
+        runtime_name = Some runtime_name;
+        all_modifiers = tokens;
+      }
+
+(* ------------------------------------------------------------------ *)
+(* Comparisons (deprecated in favour of experiment views): a/b blocks   *)
+(* -> inter-runtime comparisons, as the native emitter maps them.       *)
+(* ------------------------------------------------------------------ *)
 
 (* `runtime.options` is pinned ALWAYS, even when empty: a stock build has
    options=[] and must not be matched by its own same-version variants (fp /
-   flambda), whose selectors carry non-empty options. Omitting the empty list
-   under-specifies the baseline so it collapses onto every variant. *)
-let runtime_selector (rts : (string, rt_identity) Hashtbl.t) name : Contract.selector =
-  match Hashtbl.find_opt rts name with
-  | Some id ->
-      [ ("runtime.version", `String (match id.rv with Some v -> v | None -> name));
-        ("runtime.options", `List (List.map (fun o -> `String o) id.ro)) ]
-      @ (match id.rc with Some c -> [ ("runtime.commit", `String c) ] | None -> [])
+   flambda), whose selectors carry non-empty options. *)
+let runtime_selector rc name : Contract.selector =
+  match runtime_spec rc name with
+  | Some _ ->
+      let rt = runtime_of rc name in
+      [ ("runtime.version", `String rt.version); ("runtime.options", `List (List.map (fun o -> `String o) rt.options)) ]
+      @ (match rt.commit with Some c -> [ ("runtime.commit", `String c) ] | None -> [])
   | None -> [ ("runtime.version", `String name); ("runtime.options", `List []) ]
 
 let comp_names = function
@@ -267,52 +372,29 @@ let comp_names = function
   | `List l -> List.filter_map (function `String s -> Some s | _ -> None) l
   | _ -> []
 
-let map_comparisons (blocks : Yojson.Safe.t list) rts : Contract.comparison list =
+let map_comparisons rc : Contract.comparison list =
+  let blocks = match List.assoc_opt "comparisons" rc with Some (`List l) -> l | _ -> [] in
   List.concat_map
     (fun block ->
-      match block with
-      | `Assoc fields -> (
-          match (List.assoc_opt "a" fields, List.assoc_opt "b" fields) with
-          | Some a, Some b ->
-              let mode = match List.assoc_opt "mode" fields with Some (`String m) -> Some m | _ -> Some "pairwise" in
-              let label = match List.assoc_opt "label" fields with Some (`String l) -> Some l | _ -> None in
-              List.map
-                (fun base ->
-                  Contract.
-                    {
-                      kind = "inter";
-                      label;
-                      over = Some (`String "runtime");
-                      mode;
-                      baseline = Some (runtime_selector rts base);
-                      variants = Some (List.map (runtime_selector rts) (comp_names b));
-                      fix = None;
-                      baseline_at = None;
-                    })
-                (comp_names a)
-          | _ -> [])
+      let f = fields block in
+      match (List.assoc_opt "a" f, List.assoc_opt "b" f) with
+      | Some a, Some b ->
+          List.map
+            (fun base ->
+              Contract.
+                {
+                  kind = "inter";
+                  label = str_field "label" f;
+                  over = Some (`String "runtime");
+                  mode = Some (Option.value (str_field "mode" f) ~default:"pairwise");
+                  baseline = Some (runtime_selector rc base);
+                  variants = Some (List.map (runtime_selector rc) (comp_names b));
+                  fix = None;
+                  baseline_at = None;
+                })
+            (comp_names a)
       | _ -> [])
     blocks
-
-let config_of_meta (rts : (string, rt_identity) Hashtbl.t) (m : meta) : Contract.config_descriptor =
-  (* prefer authoritative identity from runbms.yml; fall back to filename parse.
-     When there is no explicit `version:` (commit-based runtimes), fall back to
-     the runtime NAME — matching both the native emitter and the comparison
-     selectors (runtime_selector), so config_ids join and comparisons resolve. *)
-  let kind, version, commit, options =
-    match Hashtbl.find_opt rts m.runtime_name with
-    | Some id -> (id.rk, (match id.rv with Some v -> v | None -> m.runtime_name), id.rc, id.ro)
-    | None -> (m.kind, m.runtime_name, None, m.options)
-  in
-  let runtime = Contract.{ kind; version; commit; options } in
-  {
-    config_id = Registry.canonical_config_id runtime m.dimensions;
-    runtime;
-    dimensions = m.dimensions;
-    tools = [ "perf"; "olly" ];
-    runtime_name = Some m.runtime_name;
-    modifiers = m.modifiers;
-  }
 
 (* ------------------------------------------------------------------ *)
 (* Sidecar reading                                                      *)
@@ -358,7 +440,7 @@ let path_num j key = match dotted j (String.split_on_char '.' key) with Some v -
 
 let make_metric name value : Contract.metric option =
   match List.assoc_opt name Registry.metric_catalog with
-  | Some (unit_, layer, source) -> Some Contract.{ name; value; unit_; source; layer }
+  | Some (unit_, layer, source) -> Some Contract.{ name; value; unit_; source; layer; invalid = None }
   | None -> None
 
 let warned = Hashtbl.create 4
@@ -379,11 +461,50 @@ let olly_version_ok olly =
       end
   | _ -> true
 
-let olly_metrics olly =
+(* olly says whether its event stream was complete; older olly does not, and
+   then a non-positive wall time is the sign of lost events. *)
+let olly_unreliable olly =
+  match get olly "stats_reliable" with
+  | `Bool false -> Some "olly: stats_reliable is false (runtime events lost)"
+  | `Bool true -> None
+  | _ -> (
+      match path_num olly "wall_time" with
+      | Some w when w <= 0. -> Some "olly: non-positive wall time (runtime events lost)"
+      | _ -> None)
+
+(* A metric this runtime release is known to report wrongly (registry.ml). *)
+let runtime_bug (rt : Contract.runtime) name =
+  if rt.kind <> "OCaml" then None
+  else
+    List.find_map
+      (fun (v, ms, why) -> if v = rt.version && List.mem name ms then Some why else None)
+      Registry.runtime_metric_bugs
+
+let olly_metrics (rt : Contract.runtime) olly =
   let _ = olly_version_ok olly in
+  let unreliable = olly_unreliable olly in
   List.filter_map
-    (fun (path, name) -> match path_num olly path with Some v -> make_metric name v | None -> None)
+    (fun (path, name) ->
+      match path_num olly path with
+      | Some v ->
+          let invalid = match unreliable with Some _ -> unreliable | None -> runtime_bug rt name in
+          Option.map (fun (m : Contract.metric) -> { m with invalid }) (make_metric name v)
+      | None -> None)
     Registry.olly_field_map
+
+(* perf reports time counters in the unit it names: msec since perf 6.x, ns
+   with an empty unit before. The catalog's time metrics are in ns. *)
+let to_ns = [ ("", 1.); ("ns", 1.); ("nsec", 1.); ("us", 1e3); ("usec", 1e3); ("ms", 1e6); ("msec", 1e6); ("s", 1e9); ("sec", 1e9) ]
+
+let perf_value name e =
+  match fnum (get e "counter-value") with
+  | None -> None
+  | Some v -> (
+      match List.assoc_opt name Registry.metric_catalog with
+      | Some ("ns", _, _) -> (
+          let u = match get e "unit" with `String u -> String.lowercase_ascii (String.trim u) | _ -> "" in
+          match List.assoc_opt u to_ns with Some k -> Some (v *. k) | None -> None)
+      | _ -> Some v)
 
 let perf_metrics perf =
   match perf with
@@ -393,7 +514,7 @@ let perf_metrics perf =
           match get e "event" with
           | `String ev -> (
               match List.assoc_opt ev Registry.perf_event_map with
-              | Some name -> ( match fnum (get e "counter-value") with Some v -> make_metric name v | None -> None)
+              | Some name -> Option.bind (perf_value name e) (make_metric name)
               | None -> None)
           | _ -> None)
         entries
@@ -406,20 +527,102 @@ let perf_metrics perf =
 let run_id_of_dir dir =
   Filename.basename (if ends_with "/" dir then String.sub dir 0 (String.length dir - 1) else dir)
 
-let load ?runtimes ?comparison_blocks dir =
+let fail msgs =
+  List.iter (Printf.eprintf "ERROR: %s\n%!") msgs;
+  Printf.eprintf "FATAL: %d error(s); not writing\n%!" (List.length msgs);
+  exit 1
+
+(* builds.json (written by runbms beside the sidecars) names configs by their
+   config string, runtime|modifier|... *)
+let load_builds dir config_for configs benches : Contract.build list =
+  let path = Filename.concat dir "builds.json" in
+  if not (Sys.file_exists path) then []
+  else
+    List.filter_map
+      (fun row ->
+        let f = fields row in
+        let s k = str_field k f in
+        match (s "benchmark", s "suite", s "config", s "runtime_build") with
+        | Some name, Some suite, Some cfg, Some runtime_build -> (
+            match String.split_on_char '|' cfg with
+            | rt :: tokens -> (
+                match config_for rt tokens with
+                | Ok (c : Contract.config_descriptor)
+                  when Hashtbl.mem configs c.config_id && Hashtbl.mem benches (name, suite) ->
+                    Some
+                      Contract.
+                        {
+                          benchmark = { name; suite; tags = [] };
+                          config = { config_id = c.config_id };
+                          runtime_build;
+                          source = s "source";
+                          commit = s "commit";
+                          dirty = s "dirty";
+                          content = s "content";
+                        }
+                | _ -> None)
+            | [] -> None)
+        | _ -> None)
+      (match List.assoc_opt "builds" (fields (Yojson.Safe.from_file path)) with Some (`List l) -> l | _ -> [])
+
+(* Legacy sidecars record no exit status, so crashed invocations are found in
+   the run log: one "-----" section per invocation, the program's output, then
+   "*****" and the companion JSON. An invocation crashed if its output has
+   OCaml's "Fatal error:", or if olly's wall time is non-positive and it used
+   under a tenth of the log's median CPU time. Native emission drops these. *)
+let crashed_invocations dir files base olly_recs =
+  match List.find_opt (fun f -> List.mem f files) [ base ^ ".log"; base ^ ".log.gz" ] with
+  | None -> fun _ -> false
+  | Some log ->
+      let sections = ref [] and fatal = ref false and json = ref None in
+      let close () = (match !json with Some j -> sections := (!fatal, String.concat "\n" (List.rev j)) :: !sections | None -> ()) in
+      List.iter
+        (fun l ->
+          if l = "-----" then (close (); fatal := false; json := None)
+          else if l = "*****" then json := Some []
+          else
+            match !json with
+            | Some j when j = [] || List.hd j <> "}" -> json := Some (l :: j)
+            | Some _ -> ()
+            | None -> if starts_with "Fatal error:" l then fatal := true)
+        (read_lines (Filename.concat dir log));
+      close ();
+      let sections = Array.of_list (List.rev !sections) in
+      let cpu (_, j) =
+        try
+          let r = get (Yojson.Safe.from_string j) "rusage" in
+          match (fnum (get r "user_time"), fnum (get r "system_time")) with Some u, Some s -> Some (u +. s) | _ -> None
+        with _ -> None
+      in
+      let cpus = Array.to_list sections |> List.filter_map cpu |> List.sort compare in
+      let median = match cpus with [] -> None | l -> Some (List.nth l (List.length l / 2)) in
+      fun i ->
+        i < Array.length sections
+        && (fst sections.(i)
+           ||
+           match (path_num (List.nth olly_recs i) "wall_time", cpu sections.(i), median) with
+           | Some w, Some c, Some m -> w <= 0. && c < 0.1 *. m
+           | _ -> false)
+
+let load rc decls dir =
   let run_id = run_id_of_dir dir in
-  let rts = match runtimes with Some m -> m | None -> read_runtimes dir in
-  let comparisons =
-    let blocks = match comparison_blocks with Some b -> b | None -> comparisons_from_yaml dir in
-    map_comparisons blocks rts
+  let known = List.map fst (section rc "runtimes") in
+  let cache = Hashtbl.create 16 in
+  let config_for rt tokens =
+    let key = String.concat "|" (rt :: tokens) in
+    match Hashtbl.find_opt cache key with
+    | Some r -> r
+    | None -> let r = config_of rc decls rt tokens in Hashtbl.add cache key r; r
   in
-  let files = Sys.readdir dir |> Array.to_list in
+  let files = Sys.readdir dir |> Array.to_list |> List.sort compare in
   let ollys =
     List.filter
       (fun f -> starts_with "olly_" f && (ends_with ".json" f || ends_with ".json.gz" f))
       files
   in
   let measurements = ref [] in
+  let dropped = ref 0 in
+  let errors = ref [] in
   let configs = Hashtbl.create 16 in
   let benches = Hashtbl.create 16 in
   List.iter
@@ -429,16 +632,18 @@ let load ?runtimes ?comparison_blocks dir =
         if ends_with ".json.gz" base then String.sub base 0 (String.length base - String.length ".json.gz")
         else String.sub base 0 (String.length base - String.length ".json")
       in
-      match parse_meta base with
+      match parse_meta known base with
       | None ->
           (* fail loud: a sidecar we can't place is reported, never silently dropped *)
           Printf.eprintf "WARN: skipping %s — filename did not parse to contract metadata\n%!" olly_file
-      | Some meta ->
-          let cfg = config_of_meta rts meta in
+      | Some meta -> (
+          match config_for meta.runtime_name meta.tokens with
+          | Error e -> if not (List.mem e !errors) then errors := e :: !errors
+          | Ok cfg ->
           if not (Hashtbl.mem configs cfg.config_id) then Hashtbl.add configs cfg.config_id cfg;
-          let bkey = meta.benchmark ^ "\x00" ^ meta.suite in
-          if not (Hashtbl.mem benches bkey) then
-            Hashtbl.add benches bkey Contract.{ name = meta.benchmark; suite = meta.suite; tags = [] };
+          if not (Hashtbl.mem benches (meta.benchmark, meta.suite)) then
+            Hashtbl.add benches (meta.benchmark, meta.suite)
+              Contract.{ name = meta.benchmark; suite = meta.suite; tags = [] };
           let olly_recs = json_lines (Filename.concat dir olly_file) in
           (* perf sidecar may be plain or gzipped *)
           let perf_json = "perf_" ^ base ^ ".json" in
@@ -455,7 +660,9 @@ let load ?runtimes ?comparison_blocks dir =
             if perf_recs = [] then List.length olly_recs
             else min (List.length olly_recs) (List.length perf_recs)
           in
+          let crashed = crashed_invocations dir files base olly_recs in
           for i = 0 to n - 1 do
+            if crashed i then incr dropped else begin
             let olly = List.nth olly_recs i in
             let perf = if i < List.length perf_recs then List.nth perf_recs i else `Null in
             let m =
@@ -466,7 +673,7 @@ let load ?runtimes ?comparison_blocks dir =
                   benchmark = { name = meta.benchmark; suite = meta.suite; tags = [] };
                   config = { config_id = cfg.config_id };
                   invocation = i;
-                  metrics = olly_metrics olly @ perf_metrics perf;
+                  metrics = olly_metrics cfg.runtime olly @ perf_metrics perf;
                   raw_ref =
                     ("olly", Printf.sprintf "%s#L%d" olly_file (i + 1))
                     :: (match perf_file with
@@ -475,12 +682,16 @@ let load ?runtimes ?comparison_blocks dir =
                 }
             in
             measurements := m :: !measurements
-          done)
+            end
+          done))
     ollys;
+  if !dropped > 0 then Printf.eprintf "adapter: dropped %d crashed invocation(s)\n%!" !dropped;
+  if !errors <> [] then fail (List.rev !errors);
+  let builds = load_builds dir config_for configs benches in
   let measurements = List.rev !measurements in
   let configs = Hashtbl.fold (fun _ v acc -> v :: acc) configs [] in
   let benches = Hashtbl.fold (fun _ v acc -> v :: acc) benches [] in
-  (run_id, measurements, configs, benches, comparisons)
+  (run_id, measurements, configs, benches, builds)
 
 (* ------------------------------------------------------------------ *)
 (* Manifest                                                             *)
@@ -498,20 +709,19 @@ let iso_of_run_id run_id =
 let host_of_run_id run_id =
   match String.split_on_char '-' run_id with h :: _ -> h | [] -> run_id
 
-let build_manifest run_id configs benches comparisons : Contract.manifest =
+let build_manifest run_id configs dimensions benches builds comparisons : Contract.manifest =
   {
     schema_version = Contract.schema_version;
     run_id;
     created_at = iso_of_run_id run_id;
-    machine =
-      {
-        hostname = host_of_run_id run_id;
-        cpu_model = None; cores = None; kernel = None; governor = None; isolcpus = None; turbo = None;
-      };
+    (* only the host is known from a legacy run dir *)
+    machine = Result.get_ok (Contract.machine_of_yojson (`Assoc [ ("hostname", `String (host_of_run_id run_id)) ]));
     tool_versions = [];
     configs;
+    dimensions;
     comparisons;
     benchmarks = benches;
+    builds;
     produced_by = Some adapter_version;
   }
 
@@ -541,9 +751,25 @@ let partial_for_tool (m : Contract.measurement) (tool : string) : Contract.measu
   let raw_ref = List.filter (fun (k, _) -> k = tool) m.raw_ref in
   if metrics = [] && raw_ref = [] then None else Some { m with metrics; raw_ref }
 
-let run_adapt ?runtimes ?comparison_blocks legacy_dir out_dir =
-      let run_id, ms, cfgs, benches, comparisons = load ?runtimes ?comparison_blocks legacy_dir in
-      let man = build_manifest run_id cfgs benches comparisons in
+(* The run's experiment, without its dimensions (those go in the manifest). *)
+let experiment_of rc : (Contract.experiment, string) result =
+  match experiment_block rc with
+  | None -> Ok { schema_version = None; title = None; question = None; metrics = []; compare = [] }
+  | Some block -> (
+      match List.find_opt (fun (k, _) -> not (List.mem k [ "title"; "question"; "metrics"; "dimensions"; "compare" ])) block with
+      | Some (k, _) -> Error (Printf.sprintf "experiment: unknown field %s" k)
+      | None ->
+          Result.map_error (fun e -> "experiment: " ^ e)
+            (Contract.experiment_of_yojson (`Assoc (List.remove_assoc "dimensions" block))))
+
+let run_adapt rc legacy_dir out_dir =
+      let decls = match declared_dimensions rc with Ok d -> d | Error e -> fail [ e ] in
+      let experiment = match experiment_of rc with Ok e -> e | Error e -> fail [ e ] in
+      List.iter (Printf.eprintf "WARN: dimension %s is declared but nothing references it\n%!") (unreferenced rc decls);
+      let run_id, ms, cfgs, benches, builds = load rc decls legacy_dir in
+      let cfgs = List.sort (fun (a : Contract.config_descriptor) b -> compare (a.runtime_name, a.all_modifiers) (b.runtime_name, b.all_modifiers)) cfgs in
+      let benches = List.sort compare benches in
+      let man = build_manifest run_id cfgs decls benches builds (map_comparisons rc) in
       (* self-validate *)
       let bad = ref 0 in
       List.iter
@@ -554,6 +780,18 @@ let run_adapt ?runtimes ?comparison_blocks legacy_dir out_dir =
       (match Contract.manifest_of_yojson (Contract.manifest_to_yojson man) with
        | Ok _ -> () | Error e -> incr bad; Printf.eprintf "INVALID manifest: %s\n%!" e);
       if !bad > 0 then (Printf.eprintf "FATAL: %d invalid artifact(s); not writing\n%!" !bad; exit 1);
+      (* the ingestor's dimension and view rules *)
+      let spelled e =
+        List.fold_left
+          (fun e (c : Contract.config_descriptor) ->
+            let s = String.concat "|" (Option.value c.runtime_name ~default:c.runtime.version :: c.all_modifiers) in
+            Str.global_replace (Str.regexp_string c.config_id) (c.config_id ^ " (" ^ s ^ ")") e)
+          e cfgs
+      in
+      let resolved = match Resolve.resolve man with Ok r -> r | Error e -> fail [ spelled e ] in
+      (match Resolve.views resolved experiment with
+       | Ok (_, warnings) -> List.iter (Printf.eprintf "WARN: %s\n%!") warnings
+       | Error e -> fail [ e ]);
       mkdir_p out_dir;
       write_json (Filename.concat out_dir "manifest.json") (Contract.manifest_to_yojson man);
       (* per-tool NDJSON under measurements/ ; one buffer per tool, written once *)
@@ -586,11 +824,22 @@ let run_adapt ?runtimes ?comparison_blocks legacy_dir out_dir =
               Buffer.output_buffer oc b;
               close_out oc)
         tools;
+      (* experiment.yml is the run's interpretation and may be edited by hand, so
+         an existing one is kept. *)
+      if experiment <> { schema_version = None; title = None; question = None; metrics = []; compare = [] } then begin
+        let path = Filename.concat (Filename.dirname out_dir) "experiment.yml" in
+        if Sys.file_exists path then Printf.eprintf "adapter: keeping existing %s\n%!" path
+        else
+          let y = json_to_yaml (Contract.experiment_to_yojson { experiment with schema_version = Some Contract.schema_version }) in
+          match Yaml.to_string y with
+          | Ok s -> Out_channel.with_open_bin path (fun oc -> output_string oc s)
+          | Error (`Msg e) -> Printf.eprintf "WARN: could not write %s: %s\n%!" path e
+      end;
       Printf.eprintf "adapter: wrote %d measurements as per-tool NDJSON + manifest for run %s to %s\n%!"
         (List.length ms) run_id out_dir
 
 let usage () =
-  prerr_endline "usage: adapter <legacy-run-dir> <out-dir> [--runtimes <json>] [--comparisons <json>]";
+  prerr_endline "usage: adapter <legacy-run-dir> <out-dir> [--config <json>]";
   prerr_endline "       adapter --schema-version";
   exit 2
 
@@ -602,15 +851,12 @@ let () =
          it to the installed bench-contract package to detect an outdated adapter *)
       print_endline Contract.schema_version
   | _ ->
-      let legacy = ref None and out = ref None and runtimes = ref None and comparisons = ref None in
+      let legacy = ref None and out = ref None and config = ref None in
       let i = ref 1 in
       while !i < Array.length argv do
         (match argv.(!i) with
-         | "--runtimes" when !i + 1 < Array.length argv ->
-             runtimes := Some (runtimes_from_json argv.(!i + 1));
-             incr i
-         | "--comparisons" when !i + 1 < Array.length argv ->
-             comparisons := Some (comparisons_from_json argv.(!i + 1));
+         | "--config" when !i + 1 < Array.length argv ->
+             config := Some argv.(!i + 1);
              incr i
          | s when !legacy = None -> legacy := Some s
          | s when !out = None -> out := Some s
@@ -618,6 +864,5 @@ let () =
         incr i
       done;
       (match (!legacy, !out) with
-       | Some legacy_dir, Some out_dir ->
-           run_adapt ?runtimes:!runtimes ?comparison_blocks:!comparisons legacy_dir out_dir
+       | Some legacy_dir, Some out_dir -> run_adapt (read_run_config ?config:!config legacy_dir) legacy_dir out_dir
        | _ -> usage ())
