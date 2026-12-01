@@ -512,9 +512,8 @@ suites:
         build_script: "liquidsoap-lang.build.sh"
         args: "1 12000"
 
-  # In-process replica of merlin's cram bench (7 IDE queries, main + typer domain);
-  # arg = loop count. Requires OCaml 5.5+: the merlin-domains vendored typer asserts on
-  # 5.4.1 and earlier, so set `benchmarks.macro-merlin: []` in multi-version sweeps.
+  # Merlin IDE queries generated at build time by `merl-an commands` and executed
+  # in a single server session via `ocamlmerlin server batch`.
   macro-merlin:
     type: OCamlBenchmarkSuite
     timeout: 180
@@ -522,7 +521,7 @@ suites:
       merlin_bench:
         path: "${RUNNING_MACRO_BENCH_DIR}/benchmarks/merlin"
         build_script: "merlin.build.sh"
-        args: "4"
+        args: "server batch ${RUNNING_MACRO_BENCH_DIR}/benchmarks/merlin/commands.txt"
 
   # Compiles the runtime's own ocamlc.byte (arg "") or a generated per-runtime .byte
   # (arg small/default/large, built by jsoo.build.sh). Vendored from jsoo's `ocaml-5.6`
@@ -916,10 +915,8 @@ benchmarks:
     - liq_parse_typecheck_default
     - {name: liq_parse_typecheck_large, bm_name: liq_parse_typecheck_large, timeout: 1200}
 
-  # Disabled: merlin-domains typer race (`Invalid -> assert false` in Types.rev_log at
-  # N>=2 iterations); see benchmarks/merlin/UPSTREAM_BUG.md.
-  macro-merlin: []
-    # - merlin_bench
+  macro-merlin:
+    - merlin_bench
 
   macro-jsoo:
     - jsoo
@@ -1002,6 +999,8 @@ tags:
         - liq_video_frames_pool_default
       macro-pplacer:
         - pplacer_like_default
+      macro-merlin:
+        - merlin_bench
 
   small_run:
     description: |
@@ -1286,6 +1285,8 @@ tags:
         - pplacer_like_small
         - pplacer_like_default
         - pplacer_like_large
+      macro-merlin:
+        - merlin_bench
 
   # ---------------------------------------------------------------------
   # Runtime-feature tags. Rebuilt 2026-09-21 from a fresh read of every
