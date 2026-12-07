@@ -19,12 +19,12 @@ FAKE = Path(__file__).parent / "fixtures" / "fake_mperf.py"
 CONFIG_DIR = Path(__file__).parent.parent / "src" / "running" / "config" / "base" / "ocaml"
 BASE_CONFIGS = ["micro_base.yml", "macro_base.yml"]
 
-#: What `mperf-stat -l` resolves on an Apple M5 (as7), plus mperf's software
-#: and tool events. Extend only from a real Mac.
+#: mperf's Apple silicon event names (`mperf -l` at the pinned commit), plus
+#: its software and tool events. Extend only from a real Mac.
 MPERF_EVENTS = {
     "cycles", "instructions", "branches", "branch-misses",
-    "l1d-tlb-misses", "l1i-tlb-misses", "l2-tlb-misses-data",
-    "l1d-cache-misses", "l1i-cache-misses", "map-stalls", "dispatch-stalls",
+    "l1d-tlb-misses", "l1i-tlb-misses", "l2-dtlb-misses",
+    "l1d-load-misses", "l1i-misses", "map-stalls", "dispatch-stalls",
     "task-clock", "page-faults", "duration_time", "user_time", "system_time",
 }
 
@@ -35,10 +35,10 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def fake_mperf_on_path(tmp_path, monkeypatch):
-    """Put a stand-in `mperf-stat` first on PATH and force the macOS backend."""
+    """Put a stand-in `mperf` first on PATH and force the macOS backend."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    target = bindir / "mperf-stat"
+    target = bindir / "mperf"
     shutil.copy(FAKE, target)
     target.chmod(target.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", "{}{}{}".format(bindir, os.pathsep, os.environ["PATH"]))
@@ -83,7 +83,7 @@ def test_mperf_options_follow_the_tool_not_a_subcommand(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         counters.MperfBackend().attach(42, str(tmp_path), ["cycles"],
                                        pin_prefix=["nice"])
-    assert seen[0][:4] == ["nice", "mperf-stat", "--delay", "-1"]
+    assert seen[0][:4] == ["nice", "mperf", "--delay", "-1"]
     assert seen[0][-2:] == ["-e", "cycles"]
 
 

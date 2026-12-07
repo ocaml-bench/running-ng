@@ -458,7 +458,7 @@ policy and schedulers differ too much for the latter to mean anything.
 |---|---|---|
 | `linux-perf` | `perf stat --json --inherit -p PID` | arms via the `--control` fifo handshake |
 | `freebsd-pmc` | `pmcstat -C -d -t PID -p EVENT` | arms by waiting for pmcstat's `#` header |
-| `macos-mperf` | `mperf-stat -j -p PID` | perf's `--control` handshake and NDJSON; setuid-root install only |
+| `macos-mperf` | `mperf -j -p PID` | perf's `--control` handshake and NDJSON; setuid-root install only |
 | `none` | nothing | supported configuration, not a failure; olly and rusage still run |
 
 All of them ATTACH to a PID the harness already owns. This is deliberate and
@@ -552,24 +552,26 @@ ever matters.
 Counters come from mperf (github.com/tmcgilchrist/mperf), which speaks perf
 stat's `-p`, `--delay -1 --control fifo:` and `--json` (perf 7.0's shape), so
 `MperfBackend` is `PerfBackend` with a different command line and
-`parse_perf_ndjson` reads its output unchanged. Until tmcgilchrist/mperf#6 and
-#7 merge, that means udesou/mperf's `perf-json` branch.
+`parse_perf_ndjson` reads its output unchanged. The binary is `mperf` (opam
+package `macperf`); `install_deps_macos.sh` pins tmcgilchrist/mperf master.
 
 - **Root, via setuid only.** Programming the PMU needs root
   (`kpc_force_all_ctrs_set` claims it globally; no entitlement avoids that).
-  The backend is used only when `mperf-stat` on PATH is setuid root (or the
+  The backend is used only when `mperf` on PATH is setuid root (or the
   harness is root), and warns once with the fix otherwise. mperf runs the
   target, `-o` and `--control` as the invoking user, and a setuid install may
   only `-p` that user's processes. `install_deps_macos.sh` builds it at
   `MPERF_COMMIT` in `~/.cache/running-ng/mperf`; `--setuid-mperf` installs it
   to `/usr/local/bin` with one sudo, and without it the script prints the
   commands.
-- **Event names are mperf's own** (`mperf-stat -l`): only cycles,
-  instructions, branches and branch-misses match perf. `perf_grp2/3` carry a
-  `val_macos`, which `MperfBackend` reads (its `VAL_KEY`); Apple silicon has no
+- **Event names are mperf's own** (`mperf -l`): only cycles, instructions,
+  branches, branch-misses, task-clock and page-faults match perf. Each name
+  means one PMU event per architecture; the Apple-only ones (map-stalls, the
+  TLB events) do not exist on Intel Macs. `perf_grp2/3` carry a `val_macos`,
+  which `MperfBackend` reads (its `VAL_KEY`); Apple silicon has no
   last-level-cache event, so grp3 uses L1 and TLB misses. mperf rejects the
   whole list over one unknown name; `tests/test_mperf_backend.py` pins the
-  groups to names resolved on an M5.
+  groups to the Apple silicon names.
 - **task-clock and page-faults come from a kernel trace** (context switches
   and `vm_fault`), not the PMU. Through the harness, page-faults reads about
   1,700 below rusage: faults before the `-p` attach are missed, as with perf.

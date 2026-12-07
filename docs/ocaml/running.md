@@ -36,10 +36,10 @@ check access, `sudo sysctl kernel.perf_event_paranoid=1` if denied), FreeBSD use
 `pmcstat` (`kldload hwpmc`, no root needed after that), and macOS uses
 [mperf](https://github.com/tmcgilchrist/mperf), which `install_deps.sh` installs.
 mperf needs setuid root, as its
-[README](https://github.com/tmcgilchrist/mperf#running-without-sudo) describes:
+[README](https://github.com/tmcgilchrist/mperf#building-and-installing) describes:
 pass `--setuid-mperf` or run the commands the script prints.
 Note that metrics are still produced through olly and rusage when no perf
-variant (`perf`, `pmcstat` or `mperf-stat`) is installed.
+variant (`perf`, `pmcstat` or `mperf`) is installed.
 
 ## Subcommands
 

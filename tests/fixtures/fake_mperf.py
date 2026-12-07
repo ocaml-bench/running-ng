@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stand-in for mperf-stat -p (github.com/tmcgilchrist/mperf): perf stat's
+"""Stand-in for mperf -p (github.com/tmcgilchrist/mperf): perf stat's
 --delay -1/--control handshake, then perf 7.0's NDJSON once the target exits.
 """
 import os, sys, time
@@ -21,8 +21,8 @@ if target is None or out is None or not json_out:
     sys.stderr.write("fake mperf: expected -j -p PID -o FILE\n"); sys.exit(1)
 
 KNOWN = {"cycles", "instructions", "branches", "branch-misses",
-         "l1d-tlb-misses", "l1i-tlb-misses", "l2-tlb-misses-data",
-         "l1d-cache-misses", "l1i-cache-misses", "map-stalls", "dispatch-stalls",
+         "l1d-tlb-misses", "l1i-tlb-misses", "l2-dtlb-misses",
+         "l1d-load-misses", "l1i-misses", "map-stalls", "dispatch-stalls",
          "task-clock", "page-faults", "faults",
          "duration_time", "user_time", "system_time"}
 for e in events:

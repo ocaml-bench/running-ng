@@ -77,7 +77,7 @@ to fit the PMU without multiplexing: run one group at a time.
 | `perf_grp3` | task-clock, cycles, cache-misses, LLC-load-misses, dTLB/iTLB-load-misses | cache and TLB |
 
 On macOS, `perf_grp2` counts map-stalls and dispatch-stalls, and `perf_grp3`
-counts l1d-cache-misses, l1d-tlb-misses, l1i-tlb-misses and l2-tlb-misses-data,
+counts l1d-load-misses, l1d-tlb-misses, l1i-tlb-misses and l2-dtlb-misses,
 since Apple silicon has no last-level-cache event.
 
 Every backend **attaches** to a process the harness already owns, so the benchmark

@@ -33,11 +33,10 @@ MACRO_BENCHES_DIR="${MACRO_BENCHES_DIR:-$PARENT_DIR/macro-benches}"
 # Not "5.4.0": this is the name running.switches and the FreeBSD installer declare.
 OPAM_SWITCH="${OPAM_SWITCH:-running-ng-tools}"
 OCAML_VERSION="${OCAML_VERSION:-5.4.0}"
-# The fork carries tmcgilchrist/mperf#6 and #7 (-p, perf's JSON) until they merge.
-MPERF_REPO="${MPERF_REPO:-https://github.com/udesou/mperf.git}"
-MPERF_COMMIT="${MPERF_COMMIT:-d812272bbc74c5e45456e95797881d1a4d68ad8b}"
+MPERF_REPO="${MPERF_REPO:-https://github.com/tmcgilchrist/mperf.git}"
+MPERF_COMMIT="${MPERF_COMMIT:-861821a84aff6facf25351a33374be51c473d93e}"
 MPERF_DIR="${MPERF_DIR:-$HOME/.cache/running-ng/mperf}"
-MPERF_BIN=/usr/local/bin/mperf-stat
+MPERF_BIN=/usr/local/bin/mperf
 
 # The ~/.opam directory format requires >= 2.2.
 OPAM_MIN_VERSION="2.2.0"
@@ -156,15 +155,17 @@ if [[ "$(git -C "$MPERF_DIR" rev-parse HEAD)" != "$MPERF_COMMIT" ]]; then
     git -C "$MPERF_DIR" fetch --quiet "$MPERF_REPO"
     git -C "$MPERF_DIR" checkout --quiet --detach "$MPERF_COMMIT"
 fi
-make -C "$MPERF_DIR" --quiet -B
-ok "mperf-stat built in $MPERF_DIR"
+# The CLI is one C file. Compile it as mperf's bin/dune does, rather than with
+# dune, which would need the opam switch set up further down.
+cc -O2 -Wall -Wextra -std=c11 -o "$MPERF_DIR/mperf" "$MPERF_DIR/mperf.c"
+ok "mperf built in $MPERF_DIR"
 
 # setuid root lets it count without sudo; mperf drops root before running anything.
 mperf_installed() {
     [[ -u $MPERF_BIN && $(stat -f %u "$MPERF_BIN") == 0 ]] \
-        && cmp -s "$MPERF_DIR/mperf-stat" "$MPERF_BIN"
+        && cmp -s "$MPERF_DIR/mperf" "$MPERF_BIN"
 }
-MPERF_INSTALL=(sh -c "install -m 755 '$MPERF_DIR/mperf-stat' $MPERF_BIN \
+MPERF_INSTALL=(sh -c "install -m 755 '$MPERF_DIR/mperf' $MPERF_BIN \
     && chown root:wheel $MPERF_BIN && chmod u+s $MPERF_BIN")
 if ! mperf_installed && [[ $SETUID_MPERF -eq 1 ]]; then
     echo "  Installing $MPERF_BIN setuid root (sudo) ..."
@@ -177,7 +178,7 @@ else
     warn "perf_grp1/2/3 record olly and rusage only. To install it, either rerun"
     warn "  bash $0 --setuid-mperf"
     warn "or run"
-    warn "  sudo install -m 755 $MPERF_DIR/mperf-stat $MPERF_BIN"
+    warn "  sudo install -m 755 $MPERF_DIR/mperf $MPERF_BIN"
     warn "  sudo chown root:wheel $MPERF_BIN && sudo chmod u+s $MPERF_BIN"
 fi
 warn "Do not use time_stats (needs GNU time) or olly_gc (expects olly on PATH)."
@@ -364,7 +365,7 @@ if [[ $ERRORS -eq 0 ]]; then
     echo "  make -C $MACRO_BENCHES_DIR setup"
     echo ""
     echo "Notes:"
-    echo "  - Use perf_grp1/2/3 as on Linux: they count with mperf-stat when it is"
+    echo "  - Use perf_grp1/2/3 as on Linux: they count with mperf when it is"
     echo "    installed setuid root (--setuid-mperf), and otherwise record olly and"
     echo "    rusage only."
     echo "    time_stats and olly_gc do not work on macOS."

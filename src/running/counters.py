@@ -210,18 +210,18 @@ _warned_mperf_not_setuid = False
 
 
 class MperfBackend(PerfBackend):
-    """macOS via mperf-stat (github.com/tmcgilchrist/mperf), which takes perf
+    """macOS via mperf (github.com/tmcgilchrist/mperf), which takes perf
     stat's -p, --control and --json and writes the same NDJSON.
 
     Programming the PMU needs root, so only a setuid-root install is used;
     the benchmark and the output file stay the invoking user's. Event names are
-    mperf's own (`mperf-stat -l`): only cycles, instructions, branches and
+    mperf's own (`mperf -l`): only cycles, instructions, branches and
     branch-misses are shared with perf.
     """
 
     name = "macos-mperf"
     VAL_KEY = "val_macos"
-    TOOL = "mperf-stat"
+    TOOL = "mperf"
 
     def available(self) -> bool:
         global _warned_mperf_not_setuid
