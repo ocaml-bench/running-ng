@@ -316,11 +316,11 @@ def test_baseline_macro_enables_every_suite_the_base_defines():
 
     base = yaml.safe_load((BASE_DIR / "macro_base.yml").read_text())["benchmarks"]
     live = {s_: v for s_, v in base.items() if v}
-    assert sum(len(v) for v in live.values()) == 94
-    # lavyek and merlin are empty in the base, so 21 suites carry the 94
-    assert len(live) == 21
+    assert sum(len(v) for v in live.values()) == 95
+    # lavyek is empty in the base, so 22 suites carry the 95
+    assert len(live) == 22
     assert {s_ for s_, v in base.items() if not v} == {
-        "macro-merlin", "macro-lavyek-monorepo"}
+        "macro-lavyek-monorepo"}
 
 # --- the configs must actually load -------------------------------------------
 # yaml.safe_load never exercises the `includes:` merge, so parse the file the
