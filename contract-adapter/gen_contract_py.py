@@ -28,23 +28,15 @@ DIMENSION_OF_MODIFIER = @@DIMENSION_OF_MODIFIER@@
 OLLY_OUTPUT_VERSION_SUPPORTED = @@OLLY_OUTPUT_VERSION_SUPPORTED@@
 TOOL_SUPPORTED_VERSIONS = @@TOOL_SUPPORTED_VERSIONS@@
 
-
-def _dimval(v):
-    # matches OCaml dim_value_to_string; bool is checked before int on purpose
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, int):
-        return str(v)
-    if isinstance(v, float):
-        return "%g" % v
-    return str(v)
+RUNTIME_METRIC_BUGS = @@RUNTIME_METRIC_BUGS@@
 
 
-def config_id(kind, version, commit, options, dimensions):
-    """Content hash of a config's normative fields; identical to the OCaml side."""
-    opts = _CFG_LS.join(sorted(options or []))
-    dims = _CFG_LS.join(sorted("%s=%s" % (k, _dimval(v)) for k, v in (dimensions or {}).items()))
-    canonical = _CFG_FS.join([kind, version, commit or "", opts, dims])
+def config_id(kind, version, commit, options, modifiers):
+    """Content hash of a config's normative fields; identical to the OCaml side.
+    `modifiers` are the config's modifier tokens, measurement_only ones excluded."""
+    canonical = _CFG_FS.join([kind, version, commit or "",
+                              _CFG_LS.join(sorted(options or [])),
+                              _CFG_LS.join(sorted(modifiers or []))])
     return _CFG_PREFIX + hashlib.md5(canonical.encode("utf-8")).hexdigest()
 '''
 
@@ -73,6 +65,7 @@ def main():
         "@@DIMENSION_OF_MODIFIER@@": pyliteral(vocab["dimension_of_modifier"]),
         "@@OLLY_OUTPUT_VERSION_SUPPORTED@@": pyliteral(vocab["olly_output_version_supported"]),
         "@@TOOL_SUPPORTED_VERSIONS@@": pyliteral(vocab["tool_supported_versions"]),
+        "@@RUNTIME_METRIC_BUGS@@": pyliteral(vocab["runtime_metric_bugs"]),
     }
     text = TEMPLATE
     for k, v in subs.items():

@@ -168,7 +168,17 @@ tag filter is *intersection-only* (can't re-enable a program absent from
   `base/ocaml/` and `examples/`, and `jvms.yml` is byte-identical to upstream
   again.
 - `contract-adapter/` — OCaml legacy→contract adapter + `gen_contract_py.py`
-  (regenerates `src/running/contract/vocab.py` from the contract).
+  (regenerates `src/running/contract/vocab.py` from the contract). The adapter
+  reads the whole run config (`--config`, the PyYAML-resolved `runbms.yml` that
+  `running adapt` passes; `--runbms` picks another copy). PyYAML is needed
+  because `runbms.yml` carries anchors from `macro_base`, which the OCaml YAML
+  reader rejects; `bin/adapter` run directly then falls back, with a warning, to
+  identity from the filenames. With an `experiment`
+  block it resolves declared dimensions and checks views with the ingestor's
+  rules, and writes `experiment.yml` beside `contract/`, keeping an existing one
+  since it is edited by hand. It also maps `builds.json`. Unlike native
+  emission, it treats observer-type modifiers without `measurement_only` as
+  measurement-only, because runs older than the flag never set it.
 - `experiments/memtrace-poc/` — a standalone `Makefile` + `summarize_json.py`
   for poking at memtrace output; separate from the shipped
   `config/experiments/memtrace.yml`.
@@ -595,7 +605,8 @@ says so.
   so narrowing the suite must also go through `overrides:`.
 - **Every modifier in a config string is part of the contract `config_id`
   unless its definition says `measurement_only: true`** (`NativeEmitter._descriptor`).
-  A token in `vocab.DIMENSION_OF_MODIFIER` keeps its canonical dimension
+  The id hashes the runtime and those tokens (contract 1.1); dimensions are
+  derived and not part of it. A token in `vocab.DIMENSION_OF_MODIFIER` keeps its canonical dimension
   (`s-32768` → `minor_heap`); any other becomes a dimension under its own name,
   `name=value` for `name-value` tokens and `name=true` for flags (a `ModifierSet`
   is one flag). The perf/olly/memtrace attach groups, the `pin_*` CpuPins,
@@ -701,9 +712,9 @@ says so.
   Configs now use a bare `perf_grp1` (lavyek still adds `re_par|md_par|pin_lavyek`);
   one specialised lab config still carries `re-25` but the suite values override it.
   Values are 5.5.0/32-core minimums — re-probe on a very different farm.
-  An overflow makes olly write `stats_reliable: false`; the harness warns, but
-  the flag is not a contract metric (that needs a `bench-contract` vocabulary
-  bump), so a contract consumer cannot filter those rows.
+  An overflow makes olly write `stats_reliable: false`; the harness warns, and
+  both producers mark every olly metric of that invocation `invalid` (contract
+  1.1), so consumers exclude them. `perf_incomplete` does the same for perf.
 - **`-d` (dry run) still builds compilers.** `opam_roots.ensure` is called from
   `OCaml.__init__`, which `Configuration.resolve_class()` runs before any
   dry-run check — so `-d` on a config with an unbuilt runtime compiles a
@@ -714,8 +725,10 @@ says so.
   runner classifies any `returncode != expected_exit` (default 0) as
   `SubprocessrExit.Error`, and `contract/native.py` drops crashed invocations
   wholesale — so without the declaration the cell's olly/perf data is silently
-  absent from `contract/`, while the legacy adapter (which reads the sidecars)
-  keeps it. That divergence is invisible unless you diff the two paths. No
+  absent from `contract/`, while the legacy adapter (which has no exit status)
+  drops only what the run log shows as a crash (`Fatal error:`, or a
+  non-positive olly wall time with under a tenth of the median CPU time) and
+  keeps the rest. That divergence is invisible unless you diff the two paths. No
   benchmark needs it today: `alt_ergo_unsat_smt2` exited 142 under
   `--timelimit 15` until 2026-10-06, and now stops at `--steps-bound 12000`
   and exits 0 (a timeout raised from a signal handler is fatal on OxCaml). The

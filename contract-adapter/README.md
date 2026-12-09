@@ -8,6 +8,7 @@ that the ingestor and dashboard consume:
 <out-dir>/manifest.json               # run manifest (configs, machine, comparisons, _produced_by)
 <out-dir>/measurements/olly.ndjson    # olly's per-invocation measurement records (NDJSON)
 <out-dir>/measurements/perf.ndjson    # perf's records; the ingestor merges the two by identity
+<out-dir>/../experiment.yml           # the run's experiment (title, question, metrics, views), if it has one
 ```
 (Per-tool NDJSON — olly and perf write separately and the ingestor merges records
 sharing `(run_id, config_id, benchmark, invocation)`.)
@@ -56,12 +57,6 @@ Runtime **kind / version / commit / options** come from the run's `runbms.yml`
 the filename — the filename is only the join key. `options` are the raw
 `configure_args`, the same source a native runner reads, so `config_id` matches
 across adapter and native.
-
-`runbms.yml` often uses YAML anchors/merge keys (from `macro_base`), which the
-OCaml YAML reader rejects. **`running adapt` resolves them via PyYAML** and hands
-the adapter a clean `--runtimes` JSON, so it always gets authoritative identity.
-Invoking `bin/adapter` directly still works but falls back to filename-derived
-identity (with a warning) on anchor-using configs.
 
 ## Schema-version awareness
 

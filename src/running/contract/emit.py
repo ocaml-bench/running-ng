@@ -48,7 +48,28 @@ def _check_olly_output_version(olly):
             v, vocab.OLLY_OUTPUT_VERSION_SUPPORTED)
 
 
-def olly_metrics(olly):
+OLLY_UNRELIABLE = "olly: stats_reliable is false (runtime events lost)"
+PERF_INCOMPLETE = "perf: task-clock well below CPU time (threads missed)"
+
+
+def _invalidate(metrics, reason):
+    """Kept for inspection, but not data."""
+    for m in metrics:
+        m["invalid"] = reason
+    return metrics
+
+
+def _runtime_bug(runtime, name):
+    """A metric this runtime release is known to report wrongly (registry.ml)."""
+    if not runtime or runtime.get("kind") != "OCaml":
+        return None
+    for b in vocab.RUNTIME_METRIC_BUGS:
+        if b["version"] == runtime.get("version") and name in b["metrics"]:
+            return b["reason"]
+    return None
+
+
+def olly_metrics(olly, runtime=None):
     out = []
     if not isinstance(olly, dict):
         return out
@@ -59,19 +80,45 @@ def olly_metrics(olly):
             m = _metric(name, v)
             if m:
                 out.append(m)
+    if olly.get("stats_reliable") is False:
+        _invalidate(out, OLLY_UNRELIABLE)
+    else:
+        for m in out:
+            why = _runtime_bug(runtime, m["name"])
+            if why:
+                m["invalid"] = why
     return out
 
 
-def perf_metrics(perf):
+# perf reports time counters in the unit it names: msec since perf 6.x, ns
+# with an empty unit before. The catalog's time metrics are in ns.
+_TO_NS = {"": 1.0, "ns": 1.0, "nsec": 1.0, "us": 1e3, "usec": 1e3,
+          "ms": 1e6, "msec": 1e6, "s": 1e9, "sec": 1e9}
+
+
+def _perf_value(name, e):
+    v = e.get("counter-value")
+    if vocab.METRIC_CATALOG.get(name, {}).get("unit") != "ns":
+        return v
+    scale = _TO_NS.get((e.get("unit") or "").strip().lower())
+    try:
+        return None if scale is None else float(v) * scale
+    except (TypeError, ValueError):
+        return None
+
+
+def perf_metrics(perf, incomplete=False):
     out = []
     if not isinstance(perf, list):
         return out
     for e in perf:
         name = vocab.PERF_EVENT_MAP.get(e.get("event"))
         if name:
-            m = _metric(name, e.get("counter-value"))
+            m = _metric(name, _perf_value(name, e))
             if m:
                 out.append(m)
+    if incomplete:
+        _invalidate(out, PERF_INCOMPLETE)
     return out
 
 
@@ -96,25 +143,30 @@ def dimensions_from_modifiers(modifiers):
     return dims
 
 
-def config_descriptor(kind, version, commit=None, options=None, dimensions=None,
-                      runtime_name=None, modifiers=None, tools=None):
+def config_descriptor(kind, version, commit=None, options=None, modifiers=None,
+                      dimensions=None, runtime_name=None, all_modifiers=None, tools=None):
+    """`modifiers` are the identity tokens (measurement_only ones excluded);
+    `all_modifiers` every token applied."""
     options = options or []
+    modifiers = modifiers or []
     dimensions = dimensions or {}
-    cid = vocab.config_id(kind, version, commit, options, dimensions)
+    cid = vocab.config_id(kind, version, commit, options, modifiers)
     rt = {"kind": kind, "version": version}
     if commit:
         rt["commit"] = commit
     if options:
         rt["options"] = options
     c = {"config_id": cid, "runtime": rt}
+    if modifiers:
+        c["modifiers"] = modifiers
     if dimensions:
         c["dimensions"] = dimensions
     if tools:
         c["tools"] = tools
     if runtime_name:
         c["_runtime_name"] = runtime_name
-    if modifiers:
-        c["_modifiers"] = modifiers
+    if all_modifiers:
+        c["_modifiers"] = all_modifiers
     return c
 
 
